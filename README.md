@@ -1,6 +1,6 @@
 # pq_comonotonicidade
 
-Código de apoio ao artigo "Atuária para quants, parte 4: somar o Expected Shortfall por setor pressupõe a dependência mais extrema compatível com cada risco", da publicação [Pílulas de Quant](https://pilulasdequant.com.br).
+Código de apoio ao artigo "Atuária para quants, parte 4: comonotonicidade e o pior caso na agregação de capital", da publicação [Pílulas de Quant](https://pilulasdequant.com.br).
 
 O repositório mede a dependência entre segmentos de risco (setores de crédito no SCR.data do Banco Central, grupos de ações da B3 por setor econômico) em janelas de calma e de estresse (recessão de 2015-2016, pandemia de 2020), e traduz essa dependência em capital agregado (Expected Shortfall e VaR a 99%) sob quatro hipóteses: independência, dependência calibrada, comonotonicidade e o pior caso de VaR via rearrangement algorithm.
 
