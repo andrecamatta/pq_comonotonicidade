@@ -6,7 +6,7 @@
 # estimada em cada janela a partir de dados ESTACIONÁRIOS (primeiras
 # diferenças no crédito, retorno diário já estacionário nas ações), sob
 # quatro hipóteses: independência, dependência calibrada, comonotonicidade
-# (fórmula fechada via simulação com U comum) e pior caso de VaR via
+# (VaR e ES exatos, por aditividade) e pior caso de VaR via
 # rearrangement algorithm dado só as marginais.
 #
 # Teoria de referência (ARTZNER et al., 1999; EMBRECHTS; PUCCETTI;
@@ -258,13 +258,19 @@ function run_track(nome_trilha::AbstractString, X_marg::Matrix{Float64}, X_corr:
     @printf("\n=== %s (d=%d segmentos) ===\n", nome_trilha, d)
 
     Sindep = independent_sum_sample(marg, NSIM)
-    Scomon = comonotonic_sum_sample(marg, NSIM)
+    # O teto Σ ES99 sai em forma fechada, na mesma base do RA (quantis exatos). Até dez/2026 ele
+    # vinha desta amostra de NSIM sorteios, com erro-padrão de 0,4% (crédito) e 0,7% (ações), e
+    # ficou abaixo do pior VaR no crédito. O sorteio continua aqui para conferência e para
+    # preservar a sequência de números aleatórios das cópulas simuladas a seguir.
+    es_comon_mc = es_var(comonotonic_sum_sample(marg, NSIM), ALPHA)
     es_indep = es_var(Sindep, ALPHA)
-    es_comon = es_var(Scomon, ALPHA)
-    wv, _ = rearrange_worst_var(marg, ALPHA, ra_N)
+    es_comon = comonotonic_var_es(marg, ALPHA)
+    wv, Xra = rearrange_worst_var(marg, ALPHA, ra_N)
+    wv <= sum(Xra) / ra_N <= es_comon.es || error("pior VaR acima do teto Σ ES99: base de cálculo inconsistente")
 
     @printf("Independência:         VaR99=%.4f  ES99=%.4f\n", es_indep.var, es_indep.es)
-    @printf("Comonotonicidade:      VaR99=%.4f  ES99=%.4f (= Σ ES99 marginal, teto teórico)\n", es_comon.var, es_comon.es)
+    @printf("Comonotonicidade:      VaR99=%.4f  ES99=%.4f (= Σ ES99 marginal, teto teórico, forma fechada)\n", es_comon.var, es_comon.es)
+    @printf("  conferência por simulação: VaR99=%.4f  ES99=%.4f\n", es_comon_mc.var, es_comon_mc.es)
     @printf("Pior caso de VaR (RA, N=%d): %.4f\n", ra_N, wv)
     @printf("  razão RA / VaR comonotônico = %.4f\n", wv / es_comon.var)
     @printf("  razão RA / ES comonotônico (teto teórico Σ ES99) = %.4f  (teoria: VaR(S) ≤ ES(S) ≤ Σ ES99, logo ≤ 1)\n",

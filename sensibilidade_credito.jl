@@ -24,7 +24,7 @@ function main_sens()
     Random.seed!(20261102)
     marg = fit_marginals_credit(Xc)
     ein = es_var(independent_sum_sample(marg, NSIM), ALPHA)
-    eco = es_var(comonotonic_sum_sample(marg, NSIM), ALPHA)
+    eco = comonotonic_var_es(marg, ALPHA)
     ini, fim = "2017-01", "2019-12"
     linhas = String[]
     fases = [(0, "fins de trimestre (mar, jun, set, dez)"), (1, "jan, abr, jul, out"), (2, "fev, mai, ago, nov")]

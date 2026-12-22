@@ -20,7 +20,7 @@ export kendall_tau_matrix, mean_kendall_tau, comonotonicity_coefficient,
        comonotonic_rearrangement, comonotonic_sum_sample, independent_sum_sample,
        gaussian_copula_sum_sample, rearrange_worst_var, es_var, block_bootstrap_ci,
        first_differences, empirical_tail_dependence, mean_tail_dependence,
-       gaussian_copula_tail_dependence
+       gaussian_copula_tail_dependence, expected_shortfall, comonotonic_var_es
 
 # -----------------------------------------------------------------------
 # Medidas de dependência
@@ -234,6 +234,11 @@ variância da soma das linhas (tornando-as o mais homogêneas possível, no
 espírito de "complete mixability"). O pior VaR estimado é o MÍNIMO das somas
 de linha da matriz rearranjada ao final.
 
+O mínimo das somas de linha nunca supera a média delas, que é a soma das médias
+das colunas (o rearranjo não muda as colunas). Com quantil convexo na cauda, a
+média dos pontos médios de cada coluna fica abaixo de ES_α(Xᵢ), logo o resultado
+fica abaixo de Σᵢ ES_α(Xᵢ) exato (`comonotonic_var_es`) para qualquer N.
+
 Sem prova formal de convergência (heurística numérica, não garantida; ver
 nota do próprio algoritmo em EMBRECHTS; PUCCETTI; RÜSCHENDORF). Retorna
 (pior_var, matriz_rearranjada).
@@ -274,6 +279,42 @@ function es_var(S::AbstractVector{<:Real}, alpha::Real)
     tail = S[S .>= v]
     es = isempty(tail) ? v : mean(tail)
     return (var=v, es=es)
+end
+
+"""
+    expected_shortfall(dist, alpha)
+
+ES_α exato de uma marginal, em forma fechada: Gama, t de Student (ν > 1) e
+transformações de localização-escala com escala positiva.
+Gama(k, θ): kθ P(Gama(k+1, θ) > q) / (1-α), com q = F⁻¹(α).
+t(ν): f(q) (ν + q²) / ((ν-1)(1-α)).
+"""
+function expected_shortfall(g::Gamma, alpha::Real)
+    k, theta = params(g)
+    return k * theta * ccdf(Gamma(k + 1, theta), quantile(g, alpha)) / (1 - alpha)
+end
+function expected_shortfall(t::TDist, alpha::Real)
+    nu = dof(t)
+    nu > 1 || error("ES infinito para t de Student com ν ≤ 1")
+    q = quantile(t, alpha)
+    return pdf(t, q) * (nu + q^2) / ((nu - 1) * (1 - alpha))
+end
+function expected_shortfall(a::Distributions.AffineDistribution, alpha::Real)
+    a.σ > 0 || error("escala negativa troca a cauda, caso não implementado")
+    return a.μ + a.σ * expected_shortfall(a.ρ, alpha)
+end
+
+"""
+    comonotonic_var_es(marginais, alpha)
+
+VaR e ES exatos da soma comonotônica, pela aditividade: Σᵢ VaR_α(Xᵢ) e
+Σᵢ ES_α(Xᵢ). O ES é o teto de VaR_α(S) para qualquer dependência. Fica na mesma
+base de `rearrange_worst_var`, que também parte dos quantis exatos. Uma
+estimativa Monte Carlo do teto tem erro amostral e pode cair abaixo do pior VaR.
+"""
+function comonotonic_var_es(marginais::Vector{<:UnivariateDistribution}, alpha::Real)
+    return (var=sum(quantile(m, alpha) for m in marginais),
+            es=sum(expected_shortfall(m, alpha) for m in marginais))
 end
 
 # -----------------------------------------------------------------------

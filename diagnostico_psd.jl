@@ -29,8 +29,7 @@ function diag_track(nome, X_marg, X_corr, periodos, janelas, fit_fun, min_n)
     Random.seed!(20261102)
     marg = fit_fun(X_marg)
     d = length(marg)
-    Sin = independent_sum_sample(marg, NSIM); Sco = comonotonic_sum_sample(marg, NSIM)
-    ein = es_var(Sin, ALPHA); eco = es_var(Sco, ALPHA)
+    ein = es_var(independent_sum_sample(marg, NSIM), ALPHA); eco = comonotonic_var_es(marg, ALPHA)
     rows = String[]
     for (jn, ini, fim) in janelas
         sel = periodos isa Vector{String} ? window_select(periodos, ini, fim) : [p >= ini && p <= fim for p in periodos]

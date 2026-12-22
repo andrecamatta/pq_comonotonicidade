@@ -53,15 +53,49 @@ using .Comonotonicidade
         Random.seed!(4)
         marg = [Gamma(2.0, 1.0) for _ in 1:5]
         alpha = 0.95
-        Scomon = comonotonic_sum_sample(marg, 500_000)
-        var_comon = quantile(Scomon, alpha)
-        es_comon = mean(Scomon[Scomon .>= var_comon])  # = Σ ES marginal, teto teórico
-        pior_var, _ = rearrange_worst_var(marg, alpha, 3000)
-        # O pior VaR nunca pode superar o teto teórico Σ ES marginal (= ES comonotônico).
-        @test pior_var <= es_comon * 1.01
+        var_comon, es_comon = comonotonic_var_es(marg, alpha)  # ES = Σ ES marginal, teto teórico
+        pior_var, X = rearrange_worst_var(marg, alpha, 3000)
+        # O pior VaR nunca supera o teto, sem folga: mínimo ≤ média da matriz ≤ Σ ES exato.
+        @test pior_var <= sum(X) / size(X, 1) <= es_comon
         # E, nesta classe de marginais homogêneas, fica igual ou acima do VaR comonotônico,
         # a motivação central do artigo: a soma de VaRs não é garantidamente o pior caso.
         @test pior_var >= var_comon * 0.99
+    end
+
+    @testset "ES em forma fechada contra integração do quantil" begin
+        alpha = 0.99
+        n = 20_000
+        for m in (Gamma(2.0, 1.0), Gamma(7.5, 0.01), TDist(5.0), 0.001 + 0.02 * TDist(5.0))
+            # ES = ∫₀¹ F⁻¹(1-(1-α)v) dv, com v = w² para suavizar a singularidade em v = 0
+            w = ((1:n) .- 0.5) ./ n
+            num = mean(2 .* w .* cquantile.(m, (1 - alpha) .* w .^ 2))
+            @test isapprox(expected_shortfall(m, alpha), num; rtol=1e-6)
+        end
+    end
+
+    @testset "Teto exato contra simulação e desigualdade para vários N" begin
+        Random.seed!(9)
+        alpha = 0.99
+        for marg in ([Gamma(k, 0.02) for k in 1.0:6.0], [0.001 * i + 0.01 * i * TDist(5.0) for i in 1:5])
+            c = comonotonic_var_es(marg, alpha)
+            S = comonotonic_sum_sample(marg, 500_000)
+            e = es_var(S, alpha)
+            @test isapprox(e.es, c.es; rtol=0.03)
+            # Na mesma amostra a desigualdade VaR ≤ ES é exata
+            @test e.var <= e.es
+            for N in (50, 500, 2000)
+                pior, X = rearrange_worst_var(marg, alpha, N)
+                @test pior <= sum(X) / N <= c.es
+            end
+        end
+    end
+
+    @testset "CSVs versionados: pior VaR não supera o teto" begin
+        dir = joinpath(@__DIR__, "..", "data", "output")
+        for trilha in ("credito", "credito_trimestral", "b3")
+            v = Dict(split(l, ',')[1] => split(l, ',') for l in readlines(joinpath(dir, "$(trilha)_capital_agregado.csv"))[2:end])
+            @test parse(Float64, v["pior_caso_RA"][3]) <= parse(Float64, v["comonotonicidade"][4])
+        end
     end
 
     @testset "Primeiras diferenças" begin
