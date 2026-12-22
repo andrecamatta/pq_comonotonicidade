@@ -5,8 +5,8 @@
 # Positividade da matriz sin(πτ/2) por janela e trilha (antes de qualquer
 # correção), efeito da correção por corte de autovalores (versão anterior) e
 # da projeção de Higham, e comparação de capital com equicorrelação calibrada
-# no τ médio. Usa números aleatórios comuns (mesma semente antes de cada
-# simulação) para que as diferenças de capital reflitam só a matriz.
+# no τ médio. Usa números aleatórios comuns (os mesmos sorteios em todas
+# as matrizes da trilha) para que as diferenças de capital reflitam só a matriz.
 using Printf, Random, Statistics, LinearAlgebra, Distributions
 include(joinpath(@__DIR__, "aggregate_capital.jl"))
 
@@ -18,19 +18,11 @@ function ispd(M)
     end
 end
 
-function cap(marg, corr, es_indep, es_comon; seed=20261102)
-    Random.seed!(seed)
-    S = gaussian_copula_sum_sample(marg, corr, NSIM)
-    e = es_var(S, ALPHA)
-    return (var=e.var, es=e.es, frac=(e.es - es_indep.es) / (es_comon.es - es_indep.es))
-end
-
 function diag_track(nome, X_marg, X_corr, periodos, janelas, fit_fun, min_n)
-    Random.seed!(20261102)
     marg = fit_fun(X_marg)
     d = length(marg)
-    ein = es_var(independent_sum_sample(marg, NSIM), ALPHA); eco = comonotonic_var_es(marg, ALPHA)
-    rows = String[]
+    ein = independent_var_es(marg, ALPHA); eco = comonotonic_var_es(marg, ALPHA)
+    casos = NamedTuple[]
     for (jn, ini, fim) in janelas
         sel = periodos isa Vector{String} ? window_select(periodos, ini, fim) : [p >= ini && p <= fim for p in periodos]
         Xf = X_corr[sel, :]
@@ -41,18 +33,26 @@ function diag_track(nome, X_marg, X_corr, periodos, janelas, fit_fun, min_n)
         lam = eigvals(Symmetric(R))
         C = Matrix(nearest_psd(R)); H = nearest_corr_higham(R)
         E, tbar, rho = equicorr_from_tau(T)
-        cc = cap(marg, C, ein, eco); ch = cap(marg, H, ein, eco); ce = cap(marg, E, ein, eco)
         @printf("\n[%s %s] n=%d d=%d  rank(dados)<=%d  tau_medio=%.4f rho_equi=%.4f\n", nome, jn, n, d, min(n - 1, d), tbar, rho)
         @printf("  menor autovalor sin(pi*tau/2) = %.6f ; autovalores negativos = %d ; Cholesky passa = %s\n", minimum(lam), count(<(0), lam), ispd(R))
         @printf("  clip : ||.||_F=%.4f  max|dij|=%.4f  menor autovalor=%.2e  Cholesky=%s\n", norm(C - R), maximum(abs.(C - R)), minimum(eigvals(Symmetric(C))), ispd(C))
         @printf("  Higham: ||.||_F=%.4f  max|dij|=%.4f  menor autovalor=%.2e  Cholesky=%s  diag max desvio=%.1e\n", norm(H - R), maximum(abs.(H - R)), minimum(eigvals(Symmetric(H))), ispd(H), maximum(abs.(diag(H) .- 1)))
         @printf("  ||clip-Higham||_F=%.4f\n", norm(C - H))
-        @printf("  CRN  clip  : VaR=%.4f ES=%.4f frac=%.3f\n", cc.var, cc.es, cc.frac)
-        @printf("  CRN  Higham: VaR=%.4f ES=%.4f frac=%.3f\n", ch.var, ch.es, ch.frac)
-        @printf("  CRN  equi  : VaR=%.4f ES=%.4f frac=%.3f\n", ce.var, ce.es, ce.frac)
-        push!(rows, join([nome, jn, n, d, minimum(lam), count(<(0), lam), ispd(R), norm(C - R), maximum(abs.(C - R)), norm(H - R), maximum(abs.(H - R)), cc.var, cc.es, cc.frac, ch.var, ch.es, ch.frac, ce.var, ce.es, ce.frac, tbar, rho], ","))
+        push!(casos, (; jn, n, tbar, rho, lam, R, C, H, E))
     end
-    return rows
+    sims = gaussian_copula_var_es(marg, [M for c in casos for M in (c.C, c.H, c.E)], ALPHA; nsim=NSIM, seed=SEED)
+    frac(e) = (e.es - ein.es) / (eco.es - ein.es)
+    return map(enumerate(casos)) do (i, c)
+        cc, ch, ce = sims[3i-2:3i]
+        println("\n[$nome $(c.jn)]")
+        for (rot, e) in (("clip", cc), ("Higham", ch), ("equi", ce))
+            @printf("  %-6s: VaR=%.6f ES=%.6f (ep %.1e) frac=%.4f\n", rot, e.var, e.es, e.ep_es, frac(e))
+        end
+        (trilha=nome, janela=c.jn, n=c.n, d=d, menor_autovalor_bruto=minimum(c.lam), n_autovalores_negativos=count(<(0), c.lam),
+         cholesky_bruto=ispd(c.R), frob_clip=norm(c.C - c.R), maxabs_clip=maximum(abs.(c.C - c.R)), frob_higham=norm(c.H - c.R),
+         maxabs_higham=maximum(abs.(c.H - c.R)), var_clip=cc.var, es_clip=cc.es, frac_clip=frac(cc), var_higham=ch.var, es_higham=ch.es,
+         frac_higham=frac(ch), var_equi=ce.var, es_equi=ce.es, frac_equi=frac(ce), tau_medio=c.tbar, rho_equi=c.rho)
+    end
 end
 
 function main_diag()
@@ -68,10 +68,7 @@ function main_diag()
     r2 = diag_track("b3", Xb, Xb, datas,
         [("calma_2017_2019", 20170101, 20191231), ("estresse_2015_2016", 20150101, 20161231), ("estresse_2020", 20200101, 20201231)],
         fit_marginals_b3, 30)
-    open(joinpath(OUT, "psd_diagnostico.csv"), "w") do io
-        println(io, "trilha,janela,n,d,menor_autovalor_bruto,n_autovalores_negativos,cholesky_bruto,frob_clip,maxabs_clip,frob_higham,maxabs_higham,var_clip,es_clip,frac_clip,var_higham,es_higham,frac_higham,var_equi,es_equi,frac_equi,tau_medio,rho_equi")
-        foreach(r -> println(io, r), vcat(r0, r1, r2))
-    end
+    grava_csv("psd_diagnostico.csv", vcat(r0, r1, r2))
 end
 
 main_diag()

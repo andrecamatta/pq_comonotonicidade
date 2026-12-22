@@ -5,9 +5,10 @@
 # cada trilha (crédito, ações), combinadas com a estrutura de dependência
 # estimada em cada janela a partir de dados ESTACIONÁRIOS (primeiras
 # diferenças no crédito, retorno diário já estacionário nas ações), sob
-# quatro hipóteses: independência, dependência calibrada, comonotonicidade
-# (VaR e ES exatos, por aditividade) e pior caso de VaR via
-# rearrangement algorithm dado só as marginais.
+# quatro hipóteses: independência (VaR e ES exatos, por inversão da função
+# característica), dependência calibrada (simulação com semente fixa e
+# erro-padrão reportado), comonotonicidade (VaR e ES exatos, por aditividade)
+# e pior caso de VaR via rearrangement algorithm dado só as marginais.
 #
 # Teoria de referência (ARTZNER et al., 1999; EMBRECHTS; PUCCETTI;
 # RÜSCHENDORF, 2013): VaR_α(S) ≤ ES_α(S) ≤ Σᵢ ES_α(Xᵢ) para qualquer soma S
@@ -35,7 +36,8 @@ include("src/Comonotonicidade.jl")
 using .Comonotonicidade
 
 const OUT = joinpath(@__DIR__, "data", "output")
-const NSIM = 300_000
+const NSIM = 2^30        # sorteios por matriz de correlação (cerca de 1 bilhão), erro-padrão na faixa de 1e-5 a 1e-4
+const SEED = 20261102    # semente única, a mesma em todos os scripts (números aleatórios comuns)
 const ALPHA = 0.99
 const TDIST_NU = 5.0  # graus de liberdade da t de Student usada para a perda de retorno (cauda mais pesada que a Normal)
 
@@ -239,6 +241,15 @@ function window_select(periodos::Vector{String}, ini::String, fim::String)
     return [t >= ini && t <= fim for t in periodos]
 end
 
+"Grava uma lista de NamedTuples em data/output, com os nomes dos campos no cabeçalho e números no formato `fmt`."
+function grava_csv(arquivo::AbstractString, linhas::Vector{<:NamedTuple})
+    open(joinpath(OUT, arquivo), "w") do io
+        println(io, join(keys(first(linhas)), ","))
+        foreach(l -> println(io, join(fmt.(values(l)), ",")), linhas)
+    end
+    println("Resultados exportados em ", joinpath("data", "output", arquivo))
+end
+
 """
     run_track(...)
 
@@ -252,37 +263,31 @@ só nas medidas de dependência, não aqui).
 function run_track(nome_trilha::AbstractString, X_marg::Matrix{Float64}, X_corr::Matrix{Float64},
                     periodos_corr::Vector, janelas::Vector{<:Tuple}, fit_fun::Function, ra_N::Int;
                     min_n_capital::Int=8, psd::Symbol=:higham, write_csv::Bool=true)
-    Random.seed!(20261102)
     marg = fit_fun(X_marg)
     d = length(marg)
     @printf("\n=== %s (d=%d segmentos) ===\n", nome_trilha, d)
 
-    Sindep = independent_sum_sample(marg, NSIM)
-    # O teto Σ ES99 sai em forma fechada, na mesma base do RA (quantis exatos). Até dez/2026 ele
-    # vinha desta amostra de NSIM sorteios, com erro-padrão de 0,4% (crédito) e 0,7% (ações), e
-    # ficou abaixo do pior VaR no crédito. O sorteio continua aqui para conferência e para
-    # preservar a sequência de números aleatórios das cópulas simuladas a seguir.
-    es_comon_mc = es_var(comonotonic_sum_sample(marg, NSIM), ALPHA)
-    es_indep = es_var(Sindep, ALPHA)
+    # Independência e comonotonicidade exatas; o teto Σ ES99 fica na mesma base do RA (quantis exatos).
+    es_indep = independent_var_es(marg, ALPHA)
     es_comon = comonotonic_var_es(marg, ALPHA)
     wv, Xra = rearrange_worst_var(marg, ALPHA, ra_N)
     wv <= sum(Xra) / ra_N <= es_comon.es || error("pior VaR acima do teto Σ ES99: base de cálculo inconsistente")
 
-    @printf("Independência:         VaR99=%.4f  ES99=%.4f\n", es_indep.var, es_indep.es)
-    @printf("Comonotonicidade:      VaR99=%.4f  ES99=%.4f (= Σ ES99 marginal, teto teórico, forma fechada)\n", es_comon.var, es_comon.es)
-    @printf("  conferência por simulação: VaR99=%.4f  ES99=%.4f\n", es_comon_mc.var, es_comon_mc.es)
-    @printf("Pior caso de VaR (RA, N=%d): %.4f\n", ra_N, wv)
+    @printf("Independência:         VaR99=%.6f  ES99=%.6f (exato)\n", es_indep.var, es_indep.es)
+    @printf("Comonotonicidade:      VaR99=%.6f  ES99=%.6f (exato, = Σ ES99 marginal, teto teórico)\n", es_comon.var, es_comon.es)
+    @printf("Pior caso de VaR (RA, N=%d): %.6f\n", ra_N, wv)
     @printf("  razão RA / VaR comonotônico = %.4f\n", wv / es_comon.var)
     @printf("  razão RA / ES comonotônico (teto teórico Σ ES99) = %.4f  (teoria: VaR(S) ≤ ES(S) ≤ Σ ES99, logo ≤ 1)\n",
             wv / es_comon.es)
 
     resultados = NamedTuple[]
-    push!(resultados, (janela="independencia", n=NaN, var99=es_indep.var, es99=es_indep.es))
-    push!(resultados, (janela="comonotonicidade", n=NaN, var99=es_comon.var, es99=es_comon.es))
-    push!(resultados, (janela="pior_caso_RA", n=NaN, var99=wv, es99=NaN))
+    push!(resultados, (janela="independencia", n=NaN, var99=es_indep.var, es99=es_indep.es, ep_var99=0.0, ep_es99=0.0))
+    push!(resultados, (janela="comonotonicidade", n=NaN, var99=es_comon.var, es99=es_comon.es, ep_var99=0.0, ep_es99=0.0))
+    push!(resultados, (janela="pior_caso_RA", n=NaN, var99=wv, es99=NaN, ep_var99=0.0, ep_es99=NaN))
 
-    equi = NamedTuple[]
-    diag = NamedTuple[]
+    # Matriz de correlação de cada janela e a equicorrelação calibrada no τ médio, simuladas
+    # juntas com os mesmos sorteios, para que a diferença entre elas reflita só a matriz.
+    calib = NamedTuple[]
     for (nome, ini, fim) in janelas
         sel = if periodos_corr isa Vector{String}
             window_select(periodos_corr, ini, fim)
@@ -304,50 +309,32 @@ function run_track(nome_trilha::AbstractString, X_marg::Matrix{Float64}, X_corr:
         chol_bruto = cholesky_ok(Rraw)
         corr = tau_to_gaussian_corr(T; metodo=psd)
         corrigida = psd == :higham || (psd == :auto && !chol_bruto)
-        rng0 = copy(Random.default_rng())
-        Sgc = gaussian_copula_sum_sample(marg, corr, NSIM)
-        es_gc = es_var(Sgc, ALPHA)
-        # Equicorrelação calibrada no τ médio, com os mesmos números aleatórios da cópula completa
-        # (estado do gerador restaurado antes e depois), para isolar o efeito da matriz.
-        rng1 = copy(Random.default_rng())
-        copy!(Random.default_rng(), rng0)
         Eq, tbar, rho_eq = equicorr_from_tau(T)
-        es_eq = es_var(gaussian_copula_sum_sample(marg, Eq, NSIM), ALPHA)
-        copy!(Random.default_rng(), rng1)
-        push!(equi, (janela=nome, n=n, tau_medio=tbar, rho=rho_eq, var99=es_eq.var, es99=es_eq.es))
-        frac = (es_gc.es - es_indep.es) / (es_comon.es - es_indep.es)
-        @printf("%-22s n=%-4d VaR99=%.4f  ES99=%.4f  (fração indep->comon em ES: %.2f)\n",
-                nome, n, es_gc.var, es_gc.es, frac)
-        push!(resultados, (janela=nome, n=n, var99=es_gc.var, es99=es_gc.es))
-        push!(diag, (janela=nome, n=n, tau_medio=tbar, menor_autovalor=lam_min, cholesky_bruto=chol_bruto,
-                     correcao=corrigida ? "Higham" : "nenhuma", var99=es_gc.var, es99=es_gc.es, fracao=frac,
-                     var99_equi=es_eq.var, es99_equi=es_eq.es, fracao_equi=(es_eq.es - es_indep.es) / (es_comon.es - es_indep.es)))
+        push!(calib, (; nome, n, tbar, rho_eq, lam_min, chol_bruto, corrigida, corr, Eq))
+    end
+
+    equi = NamedTuple[]
+    diag = NamedTuple[]
+    sims = gaussian_copula_var_es(marg, [M for c in calib for M in (c.corr, c.Eq)], ALPHA; nsim=NSIM, seed=SEED)
+    amplitude = es_comon.es - es_indep.es
+    for (i, c) in enumerate(calib)
+        gc, eq = sims[2i-1], sims[2i]
+        frac = (gc.es - es_indep.es) / amplitude
+        @printf("%-22s n=%-4d VaR99=%.6f (ep %.1e)  ES99=%.6f (ep %.1e)  fração indep->comon em ES: %.4f\n",
+                c.nome, c.n, gc.var, gc.ep_var, gc.es, gc.ep_es, frac)
         @printf("%-22s tau_medio=%.4f  menor autovalor sin(pi*tau/2)=%+.4f  Cholesky bruto=%s  correção=%s\n",
-                "", tbar, lam_min, chol_bruto, corrigida ? "Higham" : "nenhuma")
+                "", c.tbar, c.lam_min, c.chol_bruto, c.corrigida ? "Higham" : "nenhuma")
+        push!(resultados, (janela=c.nome, n=c.n, var99=gc.var, es99=gc.es, ep_var99=gc.ep_var, ep_es99=gc.ep_es))
+        push!(equi, (janela=c.nome, n=c.n, tau_medio=c.tbar, rho=c.rho_eq, var99=eq.var, es99=eq.es, ep_var99=eq.ep_var, ep_es99=eq.ep_es))
+        push!(diag, (janela=c.nome, n=c.n, tau_medio=c.tbar, menor_autovalor=c.lam_min, cholesky_bruto=c.chol_bruto,
+                     correcao=c.corrigida ? "Higham" : "nenhuma", var99=gc.var, es99=gc.es, fracao=frac,
+                     var99_equi=eq.var, es99_equi=eq.es, fracao_equi=(eq.es - es_indep.es) / amplitude))
     end
 
     if write_csv
-        outpath = joinpath(OUT, "$(nome_trilha)_capital_agregado.csv")
-        open(outpath, "w") do io
-            println(io, "janela,n,var99,es99")
-            for r in resultados
-                println(io, join([r.janela, r.n, r.var99, r.es99], ","))
-            end
-        end
-        @printf("Resultados exportados em %s\n", outpath)
-        open(joinpath(OUT, "$(nome_trilha)_janelas_capital.csv"), "w") do io
-            println(io, "janela,n,tau_medio,menor_autovalor,cholesky_bruto,correcao,var99,es99,fracao,var99_equi,es99_equi,fracao_equi")
-            for r in diag
-                println(io, join([r.janela, r.n, r.tau_medio, r.menor_autovalor, r.cholesky_bruto, r.correcao, r.var99, r.es99,
-                                  r.fracao, r.var99_equi, r.es99_equi, r.fracao_equi], ","))
-            end
-        end
-        open(joinpath(OUT, "$(nome_trilha)_capital_equicorrelacao.csv"), "w") do io
-            println(io, "janela,n,tau_medio,rho,var99,es99")
-            for r in equi
-                println(io, join([r.janela, r.n, r.tau_medio, r.rho, r.var99, r.es99], ","))
-            end
-        end
+        grava_csv("$(nome_trilha)_capital_agregado.csv", resultados)
+        grava_csv("$(nome_trilha)_janelas_capital.csv", diag)
+        grava_csv("$(nome_trilha)_capital_equicorrelacao.csv", equi)
     end
     return resultados
 end
@@ -381,7 +368,7 @@ function main()
     janelas_b3 = [("calma_2017_2019", 20170101, 20191231),
                   ("estresse_2015_2016", 20150101, 20161231),
                   ("estresse_2020", 20200101, 20201231)]
-    run_track("b3", Xb, Xb, datas, janelas_b3, fit_marginals_b3, 4000; min_n_capital=30)  # :higham (padrão): matrizes PD, projeção sem efeito além de ~1e-16; mantém os números publicados
+    run_track("b3", Xb, Xb, datas, janelas_b3, fit_marginals_b3, 4000; min_n_capital=30, psd=:auto)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__

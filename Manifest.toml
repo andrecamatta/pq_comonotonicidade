@@ -2,7 +2,7 @@
 
 julia_version = "1.13.3"
 manifest_format = "2.1"
-project_hash = "9f4f1a94a65fe666d8f33047cbb447ed733892c6"
+project_hash = "ace0a3593bf5e24357088e97e9662ccdce560413"
 
 [[deps.Accessors]]
 deps = ["CompositionsBase", "ConstructionBase", "Dates", "InverseFunctions", "MacroTools"]
@@ -393,6 +393,13 @@ version = "2.9.1"
     [deps.SpecialFunctions.weakdeps]
     ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 
+[[deps.StableRNGs]]
+deps = ["Random"]
+git-tree-sha1 = "448c4447d4e21ad257d862afec062b66d4f639eb"
+registries = "General"
+uuid = "860ef19b-820b-49d6-a774-d7a799459cd3"
+version = "1.1.0"
+
 [[deps.Statistics]]
 deps = ["LinearAlgebra"]
 git-tree-sha1 = "e2b53ce13a53367e96601081e33d34746b571bad"
@@ -478,7 +485,7 @@ uuid = "8e850b90-86db-534c-a0d3-1478176c7d93"
 version = "5.15.0+0"
 
 [[deps.pq_comonotonicidade]]
-deps = ["Dates", "Distributions", "LinearAlgebra", "Printf", "Random", "Statistics", "StatsBase", "Test", "ZipFile"]
+deps = ["Dates", "Distributions", "LinearAlgebra", "Printf", "Random", "StableRNGs", "Statistics", "StatsBase", "Test", "ZipFile"]
 path = "."
 uuid = "6f46f60c-1c4a-4a3b-bca9-aceb2f187d7f"
 version = "0.1.0"

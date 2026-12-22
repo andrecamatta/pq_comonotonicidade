@@ -14,6 +14,8 @@ include("src/Comonotonicidade.jl")
 using .Comonotonicidade
 
 const OUT = joinpath(@__DIR__, "data", "output")
+const SEED = 20261102   # cada réplica do bootstrap deriva a sua semente desta
+const NBOOT = 20_000
 
 function load_panel(path::AbstractString)
     lines = readlines(path)
@@ -39,7 +41,6 @@ function pivot_matrix(rows, datas::Vector{Int}, setores::Vector{String})
 end
 
 function main()
-    Random.seed!(20261102)
     rows = load_panel(joinpath(OUT, "b3_painel_setorial.csv"))
     datas = sort(unique(r.data for r in rows))
     setor_count = Dict{String,Int}()
@@ -77,23 +78,23 @@ function main()
         tau = mean_kendall_tau(Xw)
         kappa = comonotonicity_coefficient(Xw)
         block_len = 10  # ~2 semanas de pregão, para capturar autocorrelação de curto prazo
-        boot_tau = block_bootstrap_ci(Xw, mean_kendall_tau; nboot=2000, block_len=block_len)
-        boot_kappa = block_bootstrap_ci(Xw, comonotonicity_coefficient; nboot=2000, block_len=block_len)
+        boot_tau = block_bootstrap_ci(Xw, mean_kendall_tau; nboot=NBOOT, block_len=block_len, seed=SEED)
+        boot_kappa = block_bootstrap_ci(Xw, comonotonicity_coefficient; nboot=NBOOT, block_len=block_len, seed=SEED)
         @printf("%-22s  n_dias=%4d  [%d a %d]\n", nome, n, ini, fim)
-        @printf("  tau médio = %.4f  IC90%% [%.4f, %.4f]\n", tau, boot_tau.ic_lo, boot_tau.ic_hi)
-        @printf("  rho_c     = %.4f  IC90%% [%.4f, %.4f]\n", kappa, boot_kappa.ic_lo, boot_kappa.ic_hi)
+        @printf("  tau médio = %.4f  IC90%% [%.4f, %.4f] (ep %.1e, %.1e)\n", tau, boot_tau.ic_lo, boot_tau.ic_hi, boot_tau.ep_lo, boot_tau.ep_hi)
+        @printf("  rho_c     = %.4f  IC90%% [%.4f, %.4f] (ep %.1e, %.1e)\n", kappa, boot_kappa.ic_lo, boot_kappa.ic_hi, boot_kappa.ep_lo, boot_kappa.ep_hi)
         push!(resultados, (janela=nome, n=n, ini=ini, fim=fim, tau=tau, tau_lo=boot_tau.ic_lo, tau_hi=boot_tau.ic_hi,
                             kappa=kappa, kappa_lo=boot_kappa.ic_lo, kappa_hi=boot_kappa.ic_hi))
 
         if nome == "serie_completa"
             td = mean_tail_dependence(Xw; q=0.8)
-            gc = gaussian_copula_tail_dependence(tau, 0.8, 2_000_000)
+            gc = gaussian_copula_tail_dependence(tau, 0.8)
             lambda_indep = 1 - 0.8
             @printf("  dependência de cauda (q=0.8, %d pares): empírica lambda_U=%.4f lambda_L=%.4f | cópula Gaussiana (τ=%.4f) lambda_U=%.4f lambda_L=%.4f | independência=%.4f\n",
                     td.n_pairs, td.lambda_u, td.lambda_l, tau, gc.lambda_u, gc.lambda_l, lambda_indep)
             open(joinpath(OUT, "b3_dependencia_cauda.csv"), "w") do io
                 println(io, "janela,q,lambda_u,lambda_l,n_pares,lambda_u_copula_gaussiana,lambda_l_copula_gaussiana,lambda_independencia")
-                println(io, join(["serie_completa", 0.8, td.lambda_u, td.lambda_l, td.n_pairs, gc.lambda_u, gc.lambda_l, lambda_indep], ","))
+                println(io, join(fmt.(["serie_completa", 0.8, td.lambda_u, td.lambda_l, td.n_pairs, gc.lambda_u, gc.lambda_l, lambda_indep]), ","))
             end
         end
         println()
@@ -103,7 +104,7 @@ function main()
     open(outpath, "w") do io
         println(io, "janela,n_dias,inicio,fim,tau_medio,tau_ic90_lo,tau_ic90_hi,rho_c,rho_c_ic90_lo,rho_c_ic90_hi")
         for r in resultados
-            println(io, join([r.janela, r.n, r.ini, r.fim, r.tau, r.tau_lo, r.tau_hi, r.kappa, r.kappa_lo, r.kappa_hi], ","))
+            println(io, join(fmt.([r.janela, r.n, r.ini, r.fim, r.tau, r.tau_lo, r.tau_hi, r.kappa, r.kappa_lo, r.kappa_hi]), ","))
         end
     end
     @printf("Resultados exportados em %s\n", outpath)

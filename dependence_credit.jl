@@ -24,6 +24,8 @@ include("src/Comonotonicidade.jl")
 using .Comonotonicidade
 
 const OUT = joinpath(@__DIR__, "data", "output")
+const SEED = 20261102   # cada réplica do bootstrap deriva a sua semente desta
+const NBOOT = 20_000
 const FREQ = get(ENV, "CREDITO_FREQ", "mensal")
 FREQ in ("mensal", "trimestral") || error("CREDITO_FREQ deve ser mensal ou trimestral")
 const MENSAL = FREQ == "mensal"
@@ -81,7 +83,6 @@ end
 quarter_sort_key(q::AbstractString) = q
 
 function main()
-    Random.seed!(20261102)
     rows = load_panel(joinpath(OUT, MENSAL ? "scr_painel_mensal.csv" : "scr_painel_setorial.csv"))
     trimestres = sort(unique(r.trimestre for r in rows); by=quarter_sort_key)
     cnae_count = Dict{String,Int}()
@@ -124,12 +125,12 @@ function main()
         kappa = comonotonicity_coefficient(Xw)
         @printf("%-22s  n_diferencas=%2d  [%s a %s]\n", nome, n, ini, fim)
         if n >= MIN_N_BOOTSTRAP
-            boot_tau = block_bootstrap_ci(Xw, mean_kendall_tau; nboot=3000, block_len=BLOCK_LEN)
-            boot_kappa = block_bootstrap_ci(Xw, comonotonicity_coefficient; nboot=3000, block_len=BLOCK_LEN)
-            @printf("  tau médio = %.4f  IC90%% [%.4f, %.4f]  (bloco=%d %s)\n",
-                    tau, boot_tau.ic_lo, boot_tau.ic_hi, BLOCK_LEN, UNIDADE)
-            @printf("  rho_c     = %.4f  IC90%% [%.4f, %.4f]  (bloco=%d %s)\n",
-                    kappa, boot_kappa.ic_lo, boot_kappa.ic_hi, BLOCK_LEN, UNIDADE)
+            boot_tau = block_bootstrap_ci(Xw, mean_kendall_tau; nboot=NBOOT, block_len=BLOCK_LEN, seed=SEED)
+            boot_kappa = block_bootstrap_ci(Xw, comonotonicity_coefficient; nboot=NBOOT, block_len=BLOCK_LEN, seed=SEED)
+            @printf("  tau médio = %.4f  IC90%% [%.4f, %.4f] (ep %.1e, %.1e)  (bloco=%d %s)\n",
+                    tau, boot_tau.ic_lo, boot_tau.ic_hi, boot_tau.ep_lo, boot_tau.ep_hi, BLOCK_LEN, UNIDADE)
+            @printf("  rho_c     = %.4f  IC90%% [%.4f, %.4f] (ep %.1e, %.1e)  (bloco=%d %s)\n",
+                    kappa, boot_kappa.ic_lo, boot_kappa.ic_hi, boot_kappa.ep_lo, boot_kappa.ep_hi, BLOCK_LEN, UNIDADE)
             push!(resultados, (janela=nome, n=n, ini=ini, fim=fim, tau=tau,
                                 tau_lo=boot_tau.ic_lo, tau_hi=boot_tau.ic_hi,
                                 kappa=kappa, kappa_lo=boot_kappa.ic_lo, kappa_hi=boot_kappa.ic_hi,
@@ -148,7 +149,7 @@ function main()
     open(outpath, "w") do io
         println(io, "janela,n_diferencas,inicio,fim,tau_medio,tau_ic90_lo,tau_ic90_hi,rho_c,rho_c_ic90_lo,rho_c_ic90_hi,bloco")
         for r in resultados
-            println(io, join([r.janela, r.n, r.ini, r.fim, r.tau, r.tau_lo, r.tau_hi, r.kappa, r.kappa_lo, r.kappa_hi, r.bloco], ","))
+            println(io, join(fmt.([r.janela, r.n, r.ini, r.fim, r.tau, r.tau_lo, r.tau_hi, r.kappa, r.kappa_lo, r.kappa_hi, r.bloco]), ","))
         end
     end
     @printf("Resultados exportados em %s\n", outpath)
@@ -158,7 +159,7 @@ function main()
     # e com a referência teórica de independência (= 1-q, exatamente, para marginais contínuas).
     td = mean_tail_dependence(Xdiff; q=0.8)
     tau_full = mean_kendall_tau(Xdiff)
-    gc = gaussian_copula_tail_dependence(tau_full, 0.8, 2_000_000)
+    gc = gaussian_copula_tail_dependence(tau_full, 0.8)
     lambda_indep = 1 - 0.8
     @printf("\nDependência de cauda (série completa, limiar q=0.8, %d pares de setores):\n", td.n_pairs)
     @printf("  empírica:              lambda_U = %.4f  lambda_L = %.4f\n", td.lambda_u, td.lambda_l)
@@ -166,7 +167,7 @@ function main()
     @printf("  independência (referência teórica, 1-q): lambda = %.4f\n", lambda_indep)
     open(joinpath(OUT, PREFIXO * "dependencia_cauda.csv"), "w") do io
         println(io, "janela,q,lambda_u,lambda_l,n_pares,lambda_u_copula_gaussiana,lambda_l_copula_gaussiana,lambda_independencia")
-        println(io, join(["serie_completa", 0.8, td.lambda_u, td.lambda_l, td.n_pairs, gc.lambda_u, gc.lambda_l, lambda_indep], ","))
+        println(io, join(fmt.(["serie_completa", 0.8, td.lambda_u, td.lambda_l, td.n_pairs, gc.lambda_u, gc.lambda_l, lambda_indep]), ","))
     end
 
     # Matriz de Kendall's tau da série completa (em diferenças), para referência de dispersão par a par

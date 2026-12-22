@@ -15,10 +15,12 @@ using StatsBase
 using Random
 using Distributions
 using LinearAlgebra
+using StableRNGs
+using Printf
 
 export kendall_tau_matrix, mean_kendall_tau, comonotonicity_coefficient,
        comonotonic_rearrangement, comonotonic_sum_sample, independent_sum_sample,
-       gaussian_copula_sum_sample, rearrange_worst_var, es_var, block_bootstrap_ci,
+       independent_var_es, gaussian_copula_var_es, rearrange_worst_var, semente_bloco, fmt, es_var, block_bootstrap_ci,
        first_differences, empirical_tail_dependence, mean_tail_dependence,
        gaussian_copula_tail_dependence, expected_shortfall, comonotonic_var_es
 
@@ -150,77 +152,222 @@ function mean_tail_dependence(X::AbstractMatrix{<:Real}; q::Real=0.9)
 end
 
 """
-    gaussian_copula_tail_dependence(tau, q, nsim; rng)
+    gaussian_copula_tail_dependence(tau, q)
 
-Dependência de cauda λ_U, λ_L de uma cópula Gaussiana bivariada com
-correlação ρ=sin(πτ/2) (mesma conversão usada para calibrar a cópula de
-dependência da Parte 4), estimada por simulação com o mesmo estimador
-empírico usado nos dados reais (`empirical_tail_dependence`), para
-comparação direta: o quanto da dependência de cauda observada já é
-explicada por uma cópula Gaussiana calibrada só no Kendall's τ médio.
+λ = P(V > q | U > q) exato de uma cópula Gaussiana bivariada com correlação
+ρ = sin(πτ/2), a mesma medida que `empirical_tail_dependence` estima nos dados.
+Pela identidade de Plackett, com h = Φ⁻¹(q),
+P(U > q, V > q) = (1-q)² + (1/2π) ∫₀^{πτ/2} exp(-h² / (1 + sin θ)) dθ,
+integrada por Simpson. A cópula é simétrica e λ_U = λ_L.
 """
-function gaussian_copula_tail_dependence(tau::Real, q::Real, nsim::Int; rng=Random.default_rng())
-    rho = sin(pi * tau / 2)
-    Sigma = [1.0 rho; rho 1.0]
-    mvn = MvNormal(zeros(2), Sigma)
-    Z = rand(rng, mvn, nsim)
-    u1 = cdf.(Normal(), Z[1, :])
-    u2 = cdf.(Normal(), Z[2, :])
-    return empirical_tail_dependence(u1, u2; q=q)
+function gaussian_copula_tail_dependence(tau::Real, q::Real; n::Int=2000)
+    h2 = quantile(Normal(), q)^2
+    f(th) = exp(-h2 / (1 + sin(th)))
+    w = (pi * tau / 2) / n
+    s = f(0.0) + f(n * w) + 4 * sum(f(k * w) for k in 1:2:n-1) + 2 * sum(f(k * w) for k in 2:2:n-2)
+    lambda = ((1 - q)^2 + s * w / 3 / (2pi)) / (1 - q)
+    return (lambda_u=lambda, lambda_l=lambda)
 end
 
 # -----------------------------------------------------------------------
-# Simulação da soma sob diferentes hipóteses de dependência
+# Números aleatórios reproduzíveis
 # -----------------------------------------------------------------------
 
-"Amostra Monte Carlo da soma sob independência entre marginais (vetor de distribuições univariadas)."
-function independent_sum_sample(marginais::Vector{<:UnivariateDistribution}, nsim::Int; rng=Random.default_rng())
-    d = length(marginais)
+"""
+    semente_bloco(seed, b)
+
+Semente do bloco `b`, por SplitMix64. Cada bloco de simulação (ou réplica de
+bootstrap) abre um `StableRNG` próprio, e o resultado não depende do número de
+threads nem da ordem de execução. A mistura é necessária porque o StableRNG é um
+gerador multiplicativo, e sementes consecutivas dão sequências linearmente
+dependentes entre si.
+"""
+function semente_bloco(seed::Integer, b::Integer)
+    z = (seed % UInt64) + 0x9e3779b97f4a7c15 * ((b + 1) % UInt64)
+    z = (z ⊻ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ⊻ (z >> 27)) * 0x94d049bb133111eb
+    return z ⊻ (z >> 31)
+end
+
+"Formato dos números nos CSVs: 6 casas decimais, abaixo das quais ficam só o erro de simulação e o último bit do BLAS."
+fmt(x::AbstractFloat) = isnan(x) ? "NaN" : replace(@sprintf("%.6f", x), r"^-(0\.0+)$" => s"\1")
+fmt(x) = string(x)
+
+# -----------------------------------------------------------------------
+# Distribuição da soma sob diferentes hipóteses de dependência
+# -----------------------------------------------------------------------
+
+"Amostra da soma sob independência, por inversão da uniforme. Só para conferência de `independent_var_es`."
+function independent_sum_sample(marginais::Vector{<:UnivariateDistribution}, nsim::Int; rng)
     S = zeros(nsim)
-    for i in 1:d
-        S .+= rand(rng, marginais[i], nsim)
+    for m in marginais
+        S .+= quantile.(m, rand(rng, nsim))
     end
     return S
 end
 
 """
-    comonotonic_sum_sample(marginais, nsim)
+    comonotonic_sum_sample(marginais, nsim; rng)
 
-Amostra exata da soma comonotônica: um único U~Unif(0,1) é aplicado à
-inversa de cada marginal, S^c(U) = Σ Fᵢ⁻¹(U). Dá VaR/ES por fórmula fechada
-(aditividade de quantis), aqui obtida por simulação da variável U comum.
+Amostra da soma comonotônica: um único U~Unif(0,1) é aplicado à inversa de cada
+marginal, S^c(U) = Σ Fᵢ⁻¹(U). Só para conferência de `comonotonic_var_es`.
 """
-function comonotonic_sum_sample(marginais::Vector{<:UnivariateDistribution}, nsim::Int; rng=Random.default_rng())
-    d = length(marginais)
+function comonotonic_sum_sample(marginais::Vector{<:UnivariateDistribution}, nsim::Int; rng)
     U = rand(rng, nsim)
     S = zeros(nsim)
-    for i in 1:d
-        S .+= quantile.(marginais[i], U)
+    for m in marginais
+        S .+= quantile.(m, U)
     end
     return S
 end
 
-"""
-    gaussian_copula_sum_sample(marginais, correl, nsim)
+"Função característica φ(t) = E[exp(itX)] das marginais usadas: Gama, t de Student com ν = 5 e localização-escala."
+funcao_caracteristica(g::Gamma, t::Real) = ((k, theta) = params(g); exp(-k * log(complex(1.0, -theta * t))))
+function funcao_caracteristica(d::TDist, t::Real)
+    dof(d) == 5 || error("função característica implementada só para ν = 5")
+    a = sqrt(5.0) * abs(t)
+    return complex(exp(-a) * (1 + a + a^2 / 3))
+end
+funcao_caracteristica(a::Distributions.AffineDistribution, t::Real) = cis(a.μ * t) * funcao_caracteristica(a.ρ, a.σ * t)
 
-Amostra da soma sob uma cópula Gaussiana com matriz de correlação `correl`
-(calibrada empiricamente, ex. via Kendall's tau convertido por ρ=sin(πτ/2)),
-aplicada às marginais `marginais` por transformação integral de probabilidade.
-Aproximação padrão para "dependência calibrada", não o pior caso teórico.
 """
-function gaussian_copula_sum_sample(marginais::Vector{<:UnivariateDistribution}, correl::AbstractMatrix{<:Real},
-                                     nsim::Int; rng=Random.default_rng())
-    d = length(marginais)
-    # Garantir que a matriz é positiva semidefinida (pequena correção se necessário)
-    Sigma = Symmetric((correl + correl') / 2)
-    mvn = MvNormal(zeros(d), Sigma)
-    Z = rand(rng, mvn, nsim)  # d x nsim
-    S = zeros(nsim)
-    for i in 1:d
-        u = cdf.(Normal(), Z[i, :])
-        S .+= quantile.(marginais[i], clamp.(u, 1e-10, 1 - 1e-10))
+    independent_var_es(marginais, alpha; faixa=2000)
+
+VaR e ES da soma de marginais INDEPENDENTES, sem simulação, pela inversão da
+função característica φ da soma (o produto das marginais). Com tₙ = (n+½)h,
+  P(S ≤ q) = ½ - (1/π) Σₙ h Im(e^{-i tₙ q} φ(tₙ)) / tₙ
+  E|S - q| = π/h - (2/π) Σₙ h Re(e^{-i tₙ q} φ(tₙ)) / tₙ²
+e ES = q + E(S-q)⁺ / (1-α), com E(S-q)⁺ = (E|S-q| + E[S] - q)/2. As duas séries
+são exatas quando |S - q| < π/h. O erro vem só da massa além de `faixa` desvios-padrão.
+"""
+function independent_var_es(marginais::Vector{<:UnivariateDistribution}, alpha::Real; faixa::Real=2000)
+    mu, sd = sum(mean, marginais), sqrt(sum(var, marginais))
+    h = pi / (faixa * sd)
+    ts, phis = Float64[], ComplexF64[]
+    for n in 0:10_000_000
+        t = (n + 0.5) * h
+        p = prod(funcao_caracteristica(m, t) for m in marginais)
+        abs(p) < 1e-18 && break
+        push!(ts, t); push!(phis, p)
+    end
+    cdf_soma(q) = 0.5 - h / pi * sum(imag(cis(-t * q) * p) / t for (t, p) in zip(ts, phis))
+    lo, hi = mu, mu + 50sd
+    for _ in 1:80
+        m = (lo + hi) / 2
+        cdf_soma(m) < alpha ? (lo = m) : (hi = m)
+    end
+    q = (lo + hi) / 2
+    desvio = pi / h - 2h / pi * sum(real(cis(-t * q) * p) / t^2 for (t, p) in zip(ts, phis))
+    return (var=q, es=q + (desvio + mu - q) / 2 / (1 - alpha))
+end
+
+const Z_MAX = 8.5
+const Z_POR_UNIDADE = 1024
+
+"Tabela de F⁻¹(Φ(z)) em grade uniforme de z ∈ [-8,5; 8,5], interpolada linearmente na simulação (erro abaixo de 1e-6 da escala da marginal na região que define o VaR)."
+function tabela_quantil(m::UnivariateDistribution)
+    zs = range(-Z_MAX, Z_MAX; length=Int(2Z_MAX * Z_POR_UNIDADE) + 1)
+    return [z <= 0 ? quantile(m, cdf(Normal(), z)) : cquantile(m, ccdf(Normal(), z)) for z in zs]
+end
+
+"y = Σⱼ≤ᵢ L[i,j] Z[:,j], quatro colunas por passada. Operação elemento a elemento, com o mesmo resultado em qualquer largura de SIMD."
+function combina!(y, Z, L, i::Int)
+    B = length(y)
+    fill!(y, 0.0)
+    j = 1
+    while j + 3 <= i
+        l1, l2, l3, l4 = L[i, j], L[i, j+1], L[i, j+2], L[i, j+3]
+        @inbounds @simd ivdep for b in 1:B
+            y[b] = (((y[b] + l1 * Z[b, j]) + l2 * Z[b, j+1]) + l3 * Z[b, j+2]) + l4 * Z[b, j+3]
+        end
+        j += 4
+    end
+    for m in j:i
+        l = L[i, m]
+        @inbounds @simd ivdep for b in 1:B
+            y[b] += l * Z[b, m]
+        end
+    end
+    return y
+end
+
+"S += F⁻¹(Φ(y)), por interpolação linear na tabela da marginal."
+function interpola_soma!(S, tab, y)
+    cmax = Int32(length(tab) - 2)
+    @inbounds @simd ivdep for b in 1:length(y)
+        z = y[b]
+        z = ifelse(z < -Z_MAX, -Z_MAX, z)
+        z = ifelse(z > Z_MAX, Z_MAX, z)
+        x = (z + Z_MAX) * Z_POR_UNIDADE
+        c = unsafe_trunc(Int32, x)
+        c = ifelse(c > cmax, cmax, c)
+        t0, t1 = tab[c+1], tab[c+2]
+        S[b] += t0 + (x - c) * (t1 - t0)
     end
     return S
+end
+
+"Um bloco de `n` sorteios com semente própria. Para cada matriz k, guarda em `saida[k]` as somas acima de `lim[k]`."
+function bloco_copula!(saida, tabs, Ls, lim, n::Int, seed::UInt64)
+    B, d = 4096, length(tabs)
+    rng = StableRNG(seed)
+    Z = Matrix{Float64}(undef, B, d)
+    y, S = zeros(B), zeros(B)
+    for _ in 1:(n ÷ B)
+        randn!(rng, Z)
+        for (k, L) in enumerate(Ls)
+            fill!(S, 0.0)
+            for i in 1:d
+                combina!(y, Z, L, i)
+                interpola_soma!(S, tabs[i], y)
+            end
+            for s in S
+                s > lim[k] && push!(saida[k], s)
+            end
+        end
+    end
+    return saida
+end
+
+"""
+    gaussian_copula_var_es(marginais, correls, alpha; nsim, seed)
+
+VaR_α e ES_α da soma sob cópula Gaussiana, por simulação, para cada matriz de
+correlação positiva definida em `correls`, todas com os mesmos sorteios (números
+aleatórios comuns). Aproximação paramétrica para "dependência calibrada", não o
+pior caso teórico.
+
+Os `nsim` sorteios (múltiplo de 2^20) são divididos em blocos com semente própria
+(`semente_bloco`), distribuídos entre as threads. Só as somas da cauda ficam na
+memória. Devolve, por matriz, `var`, `es` e os erros-padrão `ep_var` (intervalo
+binomial das estatísticas de ordem) e `ep_es` (desvio de (S-VaR)⁺ sobre (1-α)√n).
+"""
+function gaussian_copula_var_es(marginais::Vector{<:UnivariateDistribution}, correls::Vector{<:AbstractMatrix{<:Real}},
+                                alpha::Real; nsim::Int, seed::Integer)
+    TB = 2^20
+    nsim % TB == 0 || error("nsim deve ser múltiplo de 2^20")
+    tabs = [tabela_quantil(m) for m in marginais]
+    Ls = [Matrix(cholesky(Symmetric(Matrix{Float64}(C))).L) for C in correls]
+    K = length(Ls)
+    # Bloco piloto (índice 0) fixa o limiar a partir do qual as somas são guardadas
+    piloto = bloco_copula!([Float64[] for _ in 1:K], tabs, Ls, fill(-Inf, K), TB, semente_bloco(seed, 0))
+    lim = [quantile(p, 1 - 1.1 * (1 - alpha)) for p in piloto]
+    nb = nsim ÷ TB
+    partes = Vector{Vector{Vector{Float64}}}(undef, nb)
+    Threads.@threads for b in 1:nb
+        partes[b] = bloco_copula!([Float64[] for _ in 1:K], tabs, Ls, lim, TB, semente_bloco(seed, b))
+    end
+    k = round(Int, nsim * (1 - alpha))
+    dk = round(Int, sqrt(nsim * alpha * (1 - alpha)))
+    return map(1:K) do m
+        cauda = sort!(reduce(vcat, [p[m] for p in partes]); rev=true)
+        length(cauda) > k + dk + 1 || error("limiar do piloto alto demais")
+        v = cauda[k+1]
+        exc = @view(cauda[1:k]) .- v
+        media = sum(exc) / nsim
+        ep = sqrt(sum(abs2, exc) / nsim - media^2) / sqrt(nsim) / (1 - alpha)
+        (var=v, es=v + sum(exc) / k, ep_var=(cauda[k+1-dk] - cauda[k+1+dk]) / 2, ep_es=ep)
+    end
 end
 
 """
@@ -322,22 +469,24 @@ end
 # -----------------------------------------------------------------------
 
 """
-    block_bootstrap_ci(X, statfun; nboot=2000, block_len=4, alpha=0.10, rng)
+    block_bootstrap_ci(X, statfun; nboot, block_len=4, alpha=0.10, seed)
 
 Bootstrap em bloco circular sobre as LINHAS de X (observações no tempo),
 preservando a autocorrelação serial dentro de cada bloco. `statfun` recebe
-uma matriz reamostrada e devolve um escalar. Retorna (estimativa_pontual,
-ic_inferior, ic_superior, amostras_bootstrap).
+uma matriz reamostrada e devolve um escalar. Cada réplica tem semente própria, e
+o resultado não depende do número de threads. Retorna a estimativa pontual, os
+limites do intervalo, o erro-padrão de Monte Carlo de cada limite (intervalo
+binomial das estatísticas de ordem) e as amostras.
 """
 function block_bootstrap_ci(X::AbstractMatrix{<:Real}, statfun::Function;
-                             nboot::Int=2000, block_len::Int=4, alpha::Real=0.10,
-                             rng=Random.default_rng())
+                             nboot::Int=20_000, block_len::Int=4, alpha::Real=0.10, seed::Integer)
     n = size(X, 1)
     ponto = statfun(X)
     block_len = min(block_len, n)
     nblocos = cld(n, block_len)
     boots = Vector{Float64}(undef, nboot)
-    for b in 1:nboot
+    Threads.@threads for b in 1:nboot
+        rng = StableRNG(semente_bloco(seed, b))
         idx = Int[]
         for _ in 1:nblocos
             start = rand(rng, 1:n)
@@ -345,12 +494,12 @@ function block_bootstrap_ci(X::AbstractMatrix{<:Real}, statfun::Function;
                 push!(idx, mod1(start + k, n))
             end
         end
-        idx = idx[1:n]
-        boots[b] = statfun(X[idx, :])
+        boots[b] = statfun(X[idx[1:n], :])
     end
-    lo = quantile(boots, alpha / 2)
-    hi = quantile(boots, 1 - alpha / 2)
-    return (ponto=ponto, ic_lo=lo, ic_hi=hi, amostras=boots)
+    p, dp = alpha / 2, sqrt(alpha / 2 * (1 - alpha / 2) / nboot)
+    q(u) = quantile(boots, clamp(u, 0, 1))
+    return (ponto=ponto, ic_lo=q(p), ic_hi=q(1 - p), ep_lo=(q(p + dp) - q(p - dp)) / 2,
+            ep_hi=(q(1 - p + dp) - q(1 - p - dp)) / 2, amostras=boots)
 end
 
 end # module
